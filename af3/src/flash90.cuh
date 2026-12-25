@@ -124,16 +124,22 @@ inline bool pvOverflowed() {
 // (claude, AF3_PV_TRUNK_REDO, af3.cu) The same read at the trunk's end: V8T_MISS or the device flag, which it ALWAYS leaves
 // clear (a V8T_MISS hit too, so nothing stale reaches the group's own read after the second trunk), and its own test
 // injector, AF3_PV_FORCE_TRUNK_OVF=<count> (the group's AF3_PV_FORCE_OVF stays the group's)
+// pvTrunkVerdict: the verdict on a flag value already read, for every reader of the trunk's flag (pvTrunkOverflowed here,
+// af3.cu's trunklook late read): ONE injector count for all of them - =1 forces one redo, whichever path reads - and the
+// device flag cleared on a hit
+inline bool pvTrunkVerdict(unsigned v, bool hit) {
+  static LF_TLS int force = getenv("AF3_PV_FORCE_TRUNK_OVF") ? atoi(getenv("AF3_PV_FORCE_TRUNK_OVF")) : 0;
+  if (force > 0) { --force; v = 1u; fprintf(stderr, "AF3_PV_FORCE_TRUNK_OVF: trunk overflow injected (%d left)\n", force); }
+  if (v || hit) { CK(cudaMemsetAsync(pvOvfPtr(), 0, sizeof(unsigned), STREAM)); CK(cudaStreamSynchronize(STREAM)); }   // (stream-ordered: behind whatever the late read let the host queue)
+  return hit || v != 0u;
+}
 inline bool pvTrunkOverflowed() {
   bool hit = V8T_MISS; V8T_MISS = false;
   if (!hit && (!PV_HACC_USED || PV_HACC_OFF)) return false;
   unsigned v = 0u;
   CK(cudaStreamSynchronize(STREAM));
   CK(cudaMemcpyFromSymbol(&v, LF_FL_PVOVF, sizeof v));
-  static LF_TLS int force = getenv("AF3_PV_FORCE_TRUNK_OVF") ? atoi(getenv("AF3_PV_FORCE_TRUNK_OVF")) : 0;
-  if (force > 0) { --force; v = 1u; }
-  if (v || hit) { const unsigned z = 0u; CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z)); }
-  return hit || v != 0u;
+  return pvTrunkVerdict(v, hit);
 }
 // (claude, AF3_PV_PASS0, af3.cu) the flag copied behind the work queued so far, without a wait; read once that copy is done
 inline LF_TLS unsigned* PV_PEEK = nullptr;

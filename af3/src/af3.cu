@@ -194,13 +194,9 @@ inline void arm(const float* pair, size_t elems, bool pv, bool nf) {
   CK(cudaEventRecord(EV, STREAM));
 }
 inline void read(unsigned& pv, unsigned& nf) { CK(cudaEventSynchronize(EV)); pv = PIN[0]; nf = PIN[1]; }
-// pvTrunkOverflowed's verdict from the copied flag: its test injector and its clearing of the device flag on a hit
-inline bool pvHit(unsigned v) {
-  static int force = getenv("AF3_PV_FORCE_TRUNK_OVF") ? atoi(getenv("AF3_PV_FORCE_TRUNK_OVF")) : 0;
-  if (force > 0) { --force; v = 1u; }
-  if (v) { CK(cudaMemsetAsync(fl90::pvOvfPtr(), 0, sizeof(unsigned), STREAM)); CK(cudaStreamSynchronize(STREAM)); }
-  return v != 0u;
-}
+// pvTrunkOverflowed's verdict from the copied flag: the same helper (flash90.cuh), so one AF3_PV_FORCE_TRUNK_OVF count is
+// shared by both reads, and the device flag cleared on a hit
+inline bool pvHit(unsigned v) { return fl90::pvTrunkVerdict(v, false); }
 // releaseScratch() without its device-wide wait where nothing it frees is a page buffer (scratchFree is then cudaFreeAsync
 // on STREAM, which every trunk stream has joined) and no page is held (pages::keepCardFree has nothing to give back)
 inline void releaseScratchOrdered() {
@@ -1074,6 +1070,7 @@ static int foldMain(int argc, char** argv) {
     const bool lookLater = (HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t) && framesDir.empty() && !shortPair(pairs, t.C) && !fl90::V8T_MISS &&
                            !saveEmbeddings && !saveDistogram && !STAGES && !M.flag("trunk.dialect.structuralTokens") &&
                            !(M.has("diffusion.conditioning.pairChannels") && shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels")));
+    PREP_STREAM_DEFAULT = lookLater;     // (AF3_PREP_STREAM_ALL unset: stream-ordered preparation releases for this fold only if it reads late)
     bool lookPv = false, lookNf = false;
     if (lookLater) {
       lookPv = trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::PV_HACC_USED && !fl90::PV_HACC_OFF;
@@ -1327,7 +1324,7 @@ static int foldMain(int argc, char** argv) {
     // ...and the encoder's per-token-pair projection and its pair MLP's temporaries, which only its preparation
     // reads (folded into the atom pairs' conditioning): held through every step they were 8.8 GB of the
     // sampler's peak at 10761 tokens (branch tier2-host-pair)
-    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
+    const bool streamAll = prepStreamAll();
     if (streamAll && mg::WORLD == 1 && sh::DLO < 0)
       releaseScratchStream({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
     else
@@ -1414,7 +1411,7 @@ static int foldMain(int argc, char** argv) {
         foldAtoms(); pdbTemplate();
         if (wantCifTpl) cifTpl = foldCifTemplate();
         // (--host-gap bit 8: the host pool's workers for the confidence phase's tasks started here, behind the diffusion)
-        if ((HOST_GAP & 8) && matrixjson::hostPoolOn()) matrixjson::hostPool().reserve(48);
+        if ((HOST_GAP & 8) && hostPar && matrixjson::hostPoolOn()) matrixjson::hostPool().reserve(48);   // (opt-in; not with AF3_HOST_PAR=0)
       };
       atomsPreFuture = (HOST_GAP & 1) ? matrixjson::spawn(atomsPreTask) : std::async(std::launch::async, atomsPreTask);   // (bit 1: a pool worker, not a new thread)
     }
@@ -1675,7 +1672,7 @@ static int foldMain(int argc, char** argv) {
     releaseConcatCopies(); memReport("diffusion");
     diffMs += ms(s0, clock());
     MEM_PHASE = "confidence";
-    if ((HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t)) trunklook::releaseScratchOrdered(); else releaseScratch();   // (bit 1: no device-wide wait, the card is idle here)
+    if (lookLater) trunklook::releaseScratchOrdered(); else releaseScratch();   // (bit 1, a fold that read late: no device-wide wait, the card is idle here)
     CHIRALITY = Chirality{};     // (rf3's index was scratch: the next batch of samples builds it again)
     size_t atoms3 = mask.size() * 3;
     // the confidence head reads the pseudo-beta of the token space it runs in

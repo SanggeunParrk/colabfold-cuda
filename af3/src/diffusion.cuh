@@ -10,12 +10,21 @@
 
 constexpr float SIGMA_DATA = 16.f;
 
-// --host-gap=<bits> (af3.cu), default 15; 0 is the order before. 1: the trunk's two end looks read once the diffusion's
-// preparation is queued, the releases between them stream-ordered (AF3_PREP_STREAM_ALL's default), the contacts and the
-// atom tables on host pool workers; 2: the host pool's workers below the launching thread's priority; 4: the workers
-// that wait for the contacts' and the confidence heads' copies sleep on their events instead of polling; 8: the host
-// pool's workers started behind the diffusion
-inline LF_TLS int HOST_GAP = 15;
+// --host-gap=<bits> (af3.cu), default 1; 0 is the order before. 1: the trunk's two end looks read once the diffusion's
+// preparation is queued (af3.cu lookLater: one GPU, not sharded, no frames, room for the pair), the releases between
+// them stream-ordered and AF3_PREP_STREAM_ALL's default on for that fold only (PREP_STREAM_DEFAULT below: the 400-token
+// gain needs it), the contacts and the atom tables on host pool workers. Opt-in, not in the default (no paired gain of
+// their own; 2 and 8 change the whole host pool): 2, the host pool's workers below the launching thread's priority;
+// 4, the workers that wait for the contacts' and the confidence heads' copies sleep on their events instead of polling;
+// 8, the host pool's workers started behind the diffusion (not with AF3_HOST_PAR=0; clear it for thread-limited runs)
+inline LF_TLS int HOST_GAP = 1;
+// AF3_PREP_STREAM_ALL unset: its releases stream-ordered only for a fold that took bit 1's late read (af3.cu sets this per
+// fold); elsewhere - the large-input fallback, a sharded or several-GPU fold, other callers - off, as before. Set, it wins
+inline LF_TLS bool PREP_STREAM_DEFAULT = false;
+inline bool prepStreamAll() {
+  static const int env = getenv("AF3_PREP_STREAM_ALL") ? (atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 ? 1 : 0) : -1;
+  return env >= 0 ? env == 1 : PREP_STREAM_DEFAULT;
+}
 
 // features2d = [trunk pair (Cz) | relative one-hot (139)] per pair; one-hot built in place
 // (pair rows p0 .. p0 + rows; out holds just those rows)
@@ -3912,7 +3921,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
       }
       if (!lazy) {
-        static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
+        const bool streamAll = prepStreamAll();
         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
         else releaseScratch({ "dt.pn16" });
         tc.pn16 = nullptr;
@@ -5829,7 +5838,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     }
     // the chunk loop's working rows given back before the encoder and decoder prepare beside tp and pn16
     // (0.9 GB at 1530 tokens, which is what they ran out of)
-    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
+    const bool streamAll = prepStreamAll();
     if (streamAll && mg::WORLD == 1 && !shardedPair)
       releaseScratchStream({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
                              "enc.tpln", "pt." });
