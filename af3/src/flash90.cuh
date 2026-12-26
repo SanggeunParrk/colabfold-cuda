@@ -1052,7 +1052,7 @@ FL90_DEVI uint32_t ex2h2Fold279(uint32_t s, uint32_t b) {
 // a softmax step (140 -> 56 in streamRows16_4x4K), HGMMA / DEPBAR unchanged. GH200 warm trunk, --approx 16b: 1400 -0.28%,
 // 1000 -0.56%, 600 -0.15%. The 8-bit kernels were neutral (left as they were), and the same change LOSES with the native exps
 // (plain 1400 16b +0.38%, 1000 +0.78%): their longer exps want the per-quartet overlap.
-template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false>
+template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false, bool HRANGE = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                              uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f, bool p6D4 = false) {
@@ -1083,8 +1083,15 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
     const float2 nf = __half22float2(both);
     // Rejected (the second run) on the running maximum BEFORE the ceil: NaN, above 1000 (c + thOff + 1 must stay exact), and
     // finite below -1024 (under the clamp a finite row would underflow unevenly with nothing going inf: ChatGPT's witness).
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+    if constexpr (HRANGE) {
+      // The same reject on both halves at once: in half, x in [-1024, 1000] <=> |x + 12| <= 1012 (x + 12 is exact or rounds
+      // monotonically past the representable bounds -1012 / 1012), NaN fails the unordered compare, -inf is let through.
+      const uint32_t outR = __hgtu2_mask(__habs2(__hadd2(both, __float2half2_rn(12.f))), __float2half2_rn(1012.f));
+      ovfBad |= outR & ~__heq2_mask(both, __float2half2_rn(-INFINITY)) & 0x80008000u;
+    } else {
+      if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+      if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+    }
     const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
       // d = c_new - c_old >= 0, an integer. Codes 64 x max(0, 25 - d) -> shifted: 2^(10 - d) -> times 2^-10: 2^-d, subnormal
@@ -4114,6 +4121,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
   constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   uint32_t u = 0;
+  // (EF24 16-bit) the thread's pvOvf verdict, OR-ed over its items in writeOut and raised by ONE atomic after the item loop
+  // instead of a test, branch and atomic per item and side. Same tests, same live-row guard: the same verdict.
+  uint32_t ovfAny = 0u;
   int q0, row0, h;
   for (int k = 0; itemAt(k, q0, row0, h); ++k) {
     const int qSlot = k & 1;
@@ -4142,6 +4152,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     auto writeOut = [&](int rOff, int qOff, const PVAcc<PV_HACC>& acc, uint32_t ovfBad = 0u) {
       const bool live = row0 + rOff < p.rows;
       const float inv0 = acc.inv(0, PV_HACC ? p.outSc : 1.f), inv1 = acc.inv(1, PV_HACC ? p.outSc : 1.f);
+      // (EF24) the per-item test as bits: acc.overflowed(side) (l and o exponent carries), the four output words' exponent carries,
+      // !isfinite(inv) and the side's rescale reject, OR-ed into ovfAny; bit 15 or 31 set <=> the per-item test would have fired.
+      auto noteOvf = [&](const uint32_t (&r)[4], int side, float inv, uint32_t ovfBad) __attribute__((always_inline)) {
+        if constexpr (PV_HACC && EF == 24) {
+          uint32_t m = (acc.l[side] & 0x7c007c00u) + 0x04000400u;
+#pragma unroll
+          for (int et = 0; et < 4; ++et) m |= ((acc.o[2 * et + side] & 0x7c007c00u) + 0x04000400u) | expCarry2(r[et]);
+          ovfAny |= m | (ovfBad & (side ? 0x80000000u : 0x00008000u)) | (isfinite(inv) ? 0u : 0x00008000u);
+        }
+      };
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -4163,7 +4183,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
                                       + (size_t)i * p.outPosStride + h * D + off8) = out8;
             if constexpr (PV_HACC) {
-              if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+              if constexpr (EF == 24) {
+                noteOvf(r, side, inv, ovfBad);
+              } else if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) {
+                atomicExch(p.pvOvf, 1u);
+              }
             } else {
               if ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
             }
@@ -4180,7 +4204,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
                                       + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
             if constexpr (PV_HACC) {
-              if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+              if constexpr (EF == 24) {
+                noteOvf(r, side, inv, ovfBad);
+              } else if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) {
+                atomicExch(p.pvOvf, 1u);
+              }
             } else {
               if ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
             }
@@ -4270,7 +4298,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EF == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
+            softmaxPV192s<IS_FIRST, N, true, P6, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4439,7 +4467,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
+        softmaxPV192s<IS_FIRST, N, true, P6, true>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4602,6 +4630,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       writeOut(wg, q0,      a0, ovfBad0);
       writeOut(wg, q0 + BQ, a1, ovfBad1);
     }
+  }
+  if constexpr (PV_HACC && EF == 24) {
+    if (ovfAny & 0x80008000u) atomicExch(p.pvOvf, 1u);
   }
 #endif
 }
