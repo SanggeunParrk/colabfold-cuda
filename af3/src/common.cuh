@@ -478,9 +478,9 @@ inline LF_TLS unsigned SPARSE_DENSE_CALLS = 0;
 inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 2; return v; }
 inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769; return v; }
 inline int sp16_600Env() { static const int v = getenv("AF3_FL_SP_16_600") ? atoi(getenv("AF3_FL_SP_16_600")) : 1; return v; }
-inline int sp8_600Env() { static const int v = getenv("AF3_FL_SP_8_600") ? atoi(getenv("AF3_FL_SP_8_600")) : 1; return v; }
+inline int sp8_600Env() { static const int v = getenv("AF3_FL_SP_8_600") ? atoi(getenv("AF3_FL_SP_8_600")) : 0; return v; }
 inline bool sp16_600LenOk(int n) { return n >= 577 && n <= 768 && ((n - 1) % 64) < 48; }
-inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 ? (sp8_600Env() > 0 && n >= 577 && n <= 768) : (sp16_600Env() > 0 && sp16_600LenOk(n))); }
+inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 ? (sp8_600Env() > 0 && sp16_600LenOk(n)) : (sp16_600Env() > 0 && sp16_600LenOk(n))); }
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }
 inline int spConfMinNEnv() { static const int v = getenv("AF3_FL_SP_CONF_MINN") ? atoi(getenv("AF3_FL_SP_CONF_MINN")) : 769; return v; }
 inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
