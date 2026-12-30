@@ -316,7 +316,7 @@ eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const
 //   - Pre-PDL: loads step-invariant lnScale/lnOffset/Wp + compacts active (q2tMask!=0) slots in SMEM (~42/128 active).
 //   - Post-PDL: 8 warps process ONLY active slots (~5 iters/warp, 128B coalesced float4 loads of act) -> sU[128][3],
 //     then warps 0..3 execute Euler update + centroid at 1 thread/slot (0 loops), followed by warp-parallel __ldcg reduction.
-template <bool BRIDGE = false>
+template <bool BRIDGE = false, bool SAVE_D = false>
 __global__ void __launch_bounds__(256, 4)
 eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
                  const float* __restrict__ act, const float* __restrict__ qMask,
@@ -328,10 +328,11 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
                  int* __restrict__ dStepIdx, int* __restrict__ dDone, int* __restrict__ dDoneSample,
                  int steps, size_t atoms, size_t q1,
 #if CUDART_VERSION >= 12040
-                 cudaGraphConditionalHandle condH
+                 cudaGraphConditionalHandle condH,
 #else
-                 unsigned long long condH
+                 unsigned long long condH,
 #endif
+                 float* __restrict__ cacheD = nullptr
 ) {
   __shared__ uint8_t sActSlot[128];
   __shared__ int sActQi[128];
@@ -445,6 +446,10 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
       const float d0 = (skip * n0 + outS * u0) * am;
       const float d1 = (skip * n1 + outS * u1) * am;
       const float d2 = (skip * n2 + outS * u2) * am;
+      if constexpr (SAVE_D) {
+        float* cd = cacheD + (size_t)k * atoms * 3;
+        cd[i * 3] = d0; cd[i * 3 + 1] = d1; cd[i * 3 + 2] = d2;
+      }
       const float x0 = n0 + scale * (n0 - d0);
       const float x1 = n1 + scale * (n1 - d1);
       const float x2 = n2 + scale * (n2 - d2);
@@ -508,6 +513,146 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
           cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
 #endif
         }
+      }
+    }
+  }
+}
+
+// Opt-in SE(3)-equivariant cached diffusion step (AF3_DIFF_CACHE_SIGMA > 0):
+// Reuses the previous step's denoised prediction cacheD by rigidly transforming it into the
+// current step's augmented frame R_t (cacheD - c_t) + T_t, then takes the exact EDM Euler step.
+__global__ void __launch_bounds__(256, 4)
+cachedStepEulerBridgeK(float* __restrict__ x, float* __restrict__ cacheD,
+                       const float* __restrict__ predMask, const float* __restrict__ cMask,
+                       float* __restrict__ c, const float4* __restrict__ partialIn, float4* __restrict__ partialTmp,
+                       const float* __restrict__ rotBase, const uint64_t* __restrict__ seeds,
+                       const StepScalar* __restrict__ stepTab, int* __restrict__ dStepIdx,
+                       int* __restrict__ dDone, int* __restrict__ dDoneSample,
+                       int steps, int ns, size_t atoms, unsigned ctasPerSample,
+#if CUDART_VERSION >= 12040
+                       cudaGraphConditionalHandle condH
+#else
+                       unsigned long long condH
+#endif
+) {
+  __shared__ float sC[3];
+  __shared__ float sRed[4][4];
+  __shared__ int sIsLast;
+  PDL_WAIT();
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const unsigned b = blockIdx.x, k = blockIdx.y;
+  const int sIdx = dStepIdx[0];
+  if (partialIn && dStepIdx[3]) {
+    if (tid < 32) {
+      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+      for (unsigned j = (unsigned)lane; j < ctasPerSample; j += 32u) {
+        const float4 pv = __ldcg(partialIn + (size_t)k * ctasPerSample + j);
+        s0 += pv.x; s1 += pv.y; s2 += pv.z; s3 += pv.w;
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, o);
+      }
+      if (lane == 0) {
+        const float invC = 1.f / (s3 + 1e-6f);
+        sC[0] = s0 * invC; sC[1] = s1 * invC; sC[2] = s2 * invC;
+      }
+    }
+  } else if (tid == 0) {
+    sC[0] = __ldg(c + k * 3); sC[1] = __ldg(c + k * 3 + 1); sC[2] = __ldg(c + k * 3 + 2);
+  }
+  __syncthreads();
+  const size_t aBeg = (size_t)b * 128;
+  const int nSlots = aBeg < atoms ? (int)(aBeg + 128 <= atoms ? 128 : (atoms - aBeg)) : 0;
+  if (warp < 4) {
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    if (tid < nSlots) {
+      const size_t i = aBeg + (size_t)tid;
+      float* xs = x + (size_t)k * atoms * 3;
+      float* cd = cacheD + (size_t)k * atoms * 3;
+      const float* r = rotBase + ((size_t)sIdx * ns + k) * 12;
+      const float r0 = __ldg(r), r1 = __ldg(r + 1), r2 = __ldg(r + 2);
+      const float r3 = __ldg(r + 3), r4 = __ldg(r + 4), r5 = __ldg(r + 5);
+      const float r6 = __ldg(r + 6), r7 = __ldg(r + 7), r8 = __ldg(r + 8);
+      const float r9 = __ldg(r + 9), r10 = __ldg(r + 10), r11 = __ldg(r + 11);
+      const float c0 = sC[0], c1 = sC[1], c2 = sC[2];
+      const uint64_t seed = __ldg(seeds + k);
+      const float injected = stepTab[sIdx].injected;
+      const float scale = stepTab[sIdx].coef;
+      const uint32_t step = (uint32_t)(sIdx + 1);
+      const bool live = __ldg(cMask + i) != 0.f;
+      float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+      if (live) {
+        const float p0 = xs[i * 3] - c0, p1 = xs[i * 3 + 1] - c1, p2 = xs[i * 3 + 2] - c2;
+        v0 = p0 * r0 + p1 * r3 + p2 * r6 + r9;
+        v1 = p0 * r1 + p1 * r4 + p2 * r7 + r10;
+        v2 = p0 * r2 + p1 * r5 + p2 * r8 + r11;
+      }
+      const float n0 = v0 + injected * gaussian(seed, step, i * 3);
+      const float n1 = v1 + injected * gaussian(seed, step, i * 3 + 1);
+      const float n2 = v2 + injected * gaussian(seed, step, i * 3 + 2);
+      float d0 = 0.f, d1 = 0.f, d2 = 0.f;
+      if (__ldg(predMask + i) != 0.f) {
+        const float q0 = cd[i * 3] - c0, q1 = cd[i * 3 + 1] - c1, q2 = cd[i * 3 + 2] - c2;
+        d0 = q0 * r0 + q1 * r3 + q2 * r6 + r9;
+        d1 = q0 * r1 + q1 * r4 + q2 * r7 + r10;
+        d2 = q0 * r2 + q1 * r5 + q2 * r8 + r11;
+      }
+      cd[i * 3] = d0; cd[i * 3 + 1] = d1; cd[i * 3 + 2] = d2;
+      const float x0 = n0 + scale * (n0 - d0);
+      const float x1 = n1 + scale * (n1 - d1);
+      const float x2 = n2 + scale * (n2 - d2);
+      xs[i * 3] = x0; xs[i * 3 + 1] = x1; xs[i * 3 + 2] = x2;
+      if (live) { a0 = x0; a1 = x1; a2 = x2; a3 = 1.f; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+      a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+      a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+      a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+    }
+    if (lane == 0) { sRed[warp][0] = a0; sRed[warp][1] = a1; sRed[warp][2] = a2; sRed[warp][3] = a3; }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const float p0 = sRed[0][0] + sRed[1][0] + sRed[2][0] + sRed[3][0];
+    const float p1 = sRed[0][1] + sRed[1][1] + sRed[2][1] + sRed[3][1];
+    const float p2 = sRed[0][2] + sRed[1][2] + sRed[2][2] + sRed[3][2];
+    const float p3 = sRed[0][3] + sRed[1][3] + sRed[2][3] + sRed[3][3];
+    partialTmp[(size_t)k * gridDim.x + b] = make_float4(p0, p1, p2, p3);
+    __threadfence();
+    sIsLast = (atomicAdd(dDoneSample + k, 1) == (int)gridDim.x - 1) ? 1 : 0;
+  }
+  __syncthreads();
+  if (sIsLast && warp == 0) {
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (unsigned j = (unsigned)lane; j < gridDim.x; j += 32u) {
+      const float4 pv = __ldcg(partialTmp + (size_t)k * gridDim.x + j);
+      s0 += pv.x; s1 += pv.y; s2 += pv.z; s3 += pv.w;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+      s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+      s3 += __shfl_xor_sync(0xffffffffu, s3, o);
+    }
+    if (lane == 0) {
+      dDoneSample[k] = 0;
+      const float invC = 1.f / (s3 + 1e-6f);
+      c[k * 3] = s0 * invC; c[k * 3 + 1] = s1 * invC; c[k * 3 + 2] = s2 * invC;
+      if (atomicAdd(dDone, 1) == (int)gridDim.y - 1) {
+        *dDone = 0;
+        const int next = sIdx + 1;
+        dStepIdx[0] = next;
+        dStepIdx[3] = 0;
+#if CUDART_VERSION >= 12040
+        cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
+#endif
       }
     }
   }
@@ -1208,6 +1353,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   const bool qkWinOn = dfOpt && qkWinB > qkWinA && fp8TriHopper() && lfmath::allowApprox2() &&
                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE;
   auto isQkWin = [&](int step) -> bool { return qkWinOn && step >= qkWinA && step < qkWinB; };
+  // Opt-in early high-noise SE(3)-equivariant denoiser cache (AF3_DIFF_CACHE_SIGMA > 0, default 0 = off):
+  static const double diffCacheSigma = getenv("AF3_DIFF_CACHE_SIGMA") ? atof(getenv("AF3_DIFF_CACHE_SIGMA")) : 0.0;
+  static const int diffCacheSkip = getenv("AF3_DIFF_CACHE_SKIP") ? std::clamp(atoi(getenv("AF3_DIFF_CACHE_SKIP")), 1, 3) : 1;
+  int cacheCut = 1;
+  if (diffCacheSigma > 0.0 && qkWinOn) {
+    cacheCut = qkWinA;
+    for (int step = 2; step < qkWinA; ++step) {
+      if (levels[step] < diffCacheSigma) { cacheCut = step; break; }
+    }
+  }
+  const bool diffCacheOn = diffCacheSigma > 0.0 && qkWinOn && cacheCut > 2;
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -1254,6 +1410,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
           dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
           cudaGraphConditionalHandle{});
+      float* dCacheD = diffCacheOn ? scratch<float>("sample.cacheD", all3) : nullptr;
+      if (diffCacheOn) CK(cudaMemcpyAsync(dCacheD, d1, all3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
       // (#1114: one eager pass in the window's mode, its result unused: weight packs, scratch and tile tables of that mode
       //  cannot be made during a capture. Scratch may move between folds, so the key holds SCRATCH_RELEASES)
       if (qkWinOn) {
@@ -1334,7 +1492,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) {
+      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false, bool cacheActive = false) {
       // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
       //  only the noise conditioning's projection is copied then. AF3_DC_SINGLE_COPY=1 copies both; -1 poisons the plane, a test)
       static const int dcCopyEnv = getenv("AF3_DC_SINGLE_COPY") ? atoi(getenv("AF3_DC_SINGLE_COPY")) : 0;
@@ -1366,6 +1524,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       float* dnScaled = fuseStep ? scratch<float>("dn.scaled", (size_t)ns * atoms * 3) : nullptr;
       const unsigned ctasPerSample = std::max<unsigned>(1u, (unsigned)((atoms + 127) / 128));
       float4* dPartial = (fuseStep && diffBndOn) ? scratch<float4>("sample.partial", (size_t)ns * ctasPerSample) : nullptr;
+      float4* dPartialTmp = (cacheActive && fuseStep && diffBndOn) ? scratch<float4>("sample.partialTmp", (size_t)ns * ctasPerSample) : nullptr;
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       TOMA_ACTIVE = tomaActive && tomaReady;
@@ -1379,6 +1538,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
       const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
       if (preSlot == 0) preGFill(*dfOpt, dLoopState, 0, bodySteps, false, TOMA_ACTIVE);     // (the body's levels, before its first step)
+      const bool skipThisStep = cacheActive && fuseStep && diffBndOn && bodySteps > 1 && ((bodyStep % (diffCacheSkip + 1)) != 0);
+      if (skipThisStep) {
+        pdlLaunch(cachedStepEulerBridgeK, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+            dX, dCacheD, predMask, dMask, dC, bridgePartial, dPartialTmp,
+            dRot, dSeeds, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4,
+            stopAt, ns, atoms, ctasPerSample, condH);
+        continue;
+      }
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
             (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
@@ -1406,15 +1573,29 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep && fuseLn.fused) {
         if (bridgeOn) {
-          pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
-              dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
-              q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH);
+          if (cacheActive) {
+            pdlLaunch(eulerMaskLnStepK<true, true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH, dCacheD);
+          } else {
+            pdlLaunch(eulerMaskLnStepK<true, false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH, (float*)nullptr);
+          }
         } else {
-          pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
-              dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
-              q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH);
+          if (cacheActive) {
+            pdlLaunch(eulerMaskLnStepK<false, true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH, dCacheD);
+          } else {
+            pdlLaunch(eulerMaskLnStepK<false, false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH, (float*)nullptr);
+          }
         }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
@@ -1435,7 +1616,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       };
-      auto buildLoop = [&](int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) -> cudaGraphExec_t {
+      auto buildLoop = [&](int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false, bool cacheActive = false) -> cudaGraphExec_t {
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH{};
@@ -1451,7 +1632,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
         CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
 #endif
-        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive);
+        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, cacheActive);
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1507,23 +1688,24 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const int c2 = wantSplit ? cutStep : (steps + 1);
         const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
         const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine, win; };
+        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine, win, cache; };
         std::vector<TPh> ph;
-        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine, bool win) {
+        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine, bool win, bool cache) {
           if (start > end) return;
           const int len = end - start + 1;
           if (unroll > 1 && len >= unroll) {
             const int rem = len % unroll;
-            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win });
-            ph.push_back({ end, unroll, toma, atoma, late, fine, win });
+            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win, cache });
+            ph.push_back({ end, unroll, toma, atoma, late, fine, win, cache });
           } else {
-            ph.push_back({ end, 1, toma, atoma, late, fine, win });
+            ph.push_back({ end, 1, toma, atoma, late, fine, win, cache });
           }
         };
         std::vector<int> cuts;
         auto addCut = [&](int c) { if (c > 2 && c <= steps) cuts.push_back(c); };
         addCut(c0); addCut(cAtom); addCut(c1); addCut(c2);
         if (qkWinOn) { addCut(qkWinA); addCut(qkWinB); }
+        if (diffCacheOn) { addCut(cacheCut); }
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
         cuts.push_back(steps + 1);
@@ -1538,7 +1720,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           const bool phLate = wantSplit ? (st >= cutStep) : (lateEligible && cutStep <= 2);
           const bool phFine = (c1 <= steps) ? (st >= c1) : (trimCut <= steps);
           const bool phWin = isQkWin(st);
-          if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll) {
+          const bool phCache = diffCacheOn && (st < cacheCut);
+          if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll && !phCache) {
             const int spanLen = en - st + 1;
             // (#839, Danial Gharaie) Finish a short ToMA prefix in the 1-step head while the host captures
             // the unmerged tail, saving one 4-step graph capture; gated by workload rows so long lengths keep
@@ -1556,11 +1739,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             const bool finishFirst = finishToma || (winHeadOn && qkWinOn && cuts[ci] <= steps);
             const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
             lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin;
-            headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma);
+            headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma, false);
             CK(cudaGraphLaunch(headExec, STREAM));
-            if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin });
+            if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, false });
           } else {
-            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin);
+            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phCache);
           }
           st = cuts[ci];
         }
@@ -1612,7 +1795,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             DT_ACT16_F16_WANT = DT_ACT16_WANT && TCACHE.nblocks <= 24 && actF16Eligible(dfOpt->n, ns * dfOpt->n, Cdt, ldrDt, ldnDt, false, noResDt);
             DT_DEFER_LAST = false;
           }
-          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma);
+          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma, ph[i].cache);
           prevWasToma = ph[i].toma;
         }
         lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false;
