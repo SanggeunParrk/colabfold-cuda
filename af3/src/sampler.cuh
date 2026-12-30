@@ -1222,6 +1222,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
     // Step 1 eagerly (allocates every denoiser buffer).
+    ++tk90::TOK90_SP_GEN;
     DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
     lfmath::DIFF_LATE_1A = isLate(1);
     lfmath::DTRIM_LATE = trimCut <= 1;
@@ -1272,7 +1273,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           TOMA_ACTIVE = false; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
           DT_QKWIN_WARM = warmBlkOn && !tomaReady && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
+          tk90::TOK90_SP_SUPPRESS = DT_QKWIN_WARM;
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
+          tk90::TOK90_SP_SUPPRESS = false;
           DT_QKWIN_WARM = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
