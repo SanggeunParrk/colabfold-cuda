@@ -911,9 +911,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int nPair = (4 - (qt1 % 4)) % 4;
   const int nTrip = (qt1 - 3 * nPair) / 4;
   const int qtp = nTrip + nPair;
-  // (Fable dual-warp TMA law + ChatGPT single-mbarrier count=2): 3 producer warps on EXP_FMA==24 && LAST==64 (8a 1400);
-  // all other 8a/8b variants stay single-warp byte-identical.
-  constexpr bool MULTI_PROD = (EF == 24 && LAST == 64);
+  // (Fable dual-warp TMA law + ChatGPT single-mbarrier count=2): 3 producer warps on EXP_FMA==24 for LAST==64 (1400),
+  // LAST==48 && SPLIT && SPARSE (1000 --spatt), and LAST==32 && P8T (800); other 8a/8b variants stay single-warp byte-identical.
+  constexpr bool MULTI_PROD = (EF == 24) && (LAST == 64 || (LAST == 48 && SPLIT && SPARSE) || (LAST == 32 && P8T));
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, MULTI_PROD ? 2 : 1); barInit(empty + s, 16); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
@@ -1184,7 +1184,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t u = 0; int kvPre = 0;
         int q0, row0, h; bool isPair;
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-          const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
+          const bool tri = isTri(isPair, q0);
+          const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u)
+                                         : (uint32_t)((tri ? 3 : 4) * BIAS_B);
           uint32_t spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
             if (spLmCfg && spRem0 != spFullM) {
@@ -1196,12 +1198,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                 tma3B(st,              &p.mg, full + s, q0,          0, h, HT);
                 tma3B(st + BIAS_B,     &p.mg, full + s, q0 + BQ,     0, h, HT);
                 if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mg, full + s, q0 + 2 * BQ, 0, h, HT);
-                if (!isPair) tma3B(st + 3 * BIAS_B, &p.mg, full + s, q0 + 3 * BQ, 0, h, HT);
+                if (!isPair && !tri) tma3B(st + 3 * BIAS_B, &p.mg, full + s, q0 + 3 * BQ, 0, h, HT);
               } else {
                 tma3B(st,              &p.mg, full + s, 0, q0,          h, HT);
                 tma3B(st + BIAS_B,     &p.mg, full + s, 0, q0 + BQ,     h, HT);
                 if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mg, full + s, 0, q0 + 2 * BQ, h, HT);
-                if (!isPair) tma3B(st + 3 * BIAS_B, &p.mg, full + s, 0, q0 + 3 * BQ, h, HT);
+                if (!isPair && !tri) tma3B(st + 3 * BIAS_B, &p.mg, full + s, 0, q0 + 3 * BQ, h, HT);
               }
               if constexpr (P8_KVB_BIAS) if (isPair) tma3(st + 2 * BIAS_B, &p.mv8t, full + s, 0, 128 * (p.kv8pAtRg + (row0 >> 2) + 1), h);
               ++u;
@@ -1218,12 +1220,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
               tma3B(st,              &p.mb, full + s, q0,          t * BK, h, HT);
               tma3B(st + BIAS_B,     &p.mb, full + s, q0 + BQ,     t * BK, h, HT);
               if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0 + 2 * BQ, t * BK, h, HT);
-              if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h, HT);
+              if (!isPair && !tri) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h, HT);
             } else {
               tma3B(st,              &p.mb, full + s, t * BK, q0,          h, HT);
               tma3B(st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h, HT);
               if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h, HT);
-              if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h, HT);
+              if (!isPair && !tri) tma3B(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h, HT);
             }
             if constexpr (P8_KVB_BIAS) if (isPair) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2) + 1) * tiles + t), h);
           }
@@ -1231,7 +1233,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if constexpr (!SPARSE) {
             int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
             if ((FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-              const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
+              const bool triN = isTri(pairN, q0n);
+              const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u)
+                                             : (uint32_t)((triN ? 3 : 4) * BIAS_B);
               const int lim = (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) < NST - 1 ? (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) : NST - 1;
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
@@ -1243,12 +1247,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                   tma3B(st,              &p.mb, full + s, q0n,          pre * BK, hn, HT);
                   tma3B(st + BIAS_B,     &p.mb, full + s, q0n + BQ,     pre * BK, hn, HT);
                   if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0n + 2 * BQ, pre * BK, hn, HT);
-                  if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn, HT);
+                  if (!pairN && !triN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn, HT);
                 } else {
                   tma3B(st,              &p.mb, full + s, pre * BK, q0n,          hn, HT);
                   tma3B(st + BIAS_B,     &p.mb, full + s, pre * BK, q0n + BQ,     hn, HT);
                   if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn, HT);
-                  if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn, HT);
+                  if (!pairN && !triN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn, HT);
                 }
                 if constexpr (P8_KVB_BIAS) if (pairN) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2) + 1) * tiles + pre), hn);
               }
@@ -1333,7 +1337,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             wrSpMeta(qs, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
             wrSpMeta(4 + qs, useLm ? mTmp : 0u);
           }
-          barExpect(qFull + qs, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
+          barExpect(qFull + qs, ((!P8 && isPair) || isTri(isPair, q0)) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
           tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
           tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ,     row0 + h * qHpK);
           if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
@@ -1341,7 +1345,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
           } else {
             tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
-            if (!isPair) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
+            if (!isPair && !isTri(isPair, q0)) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
           }
         }
       }
