@@ -277,7 +277,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     int itemKind, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct, float massFloor,
     const uint4* __restrict__ biasWg2 = nullptr, const uint32_t* __restrict__ negInfMask2 = nullptr, int nr = 1,
-    SpXcTable xcTbl = {}, int xcKeep = 0) {
+    const uint32_t* xcMask = nullptr, int xcKeep = 0) {
 #if SPSW_SM90
   const int tid  = (int)threadIdx.x;
   const int wg   = tid >> 7;      // 0 = hf0, 1 = hf1
@@ -677,7 +677,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
           if (spDiag & 8) { if (rt1 > 0) fMask |= (1u << (rt1 - 1)); if (rt1 + 1 < tiles) fMask |= (1u << (rt1 + 1)); }
         }
       }
-      const uint32_t xcM = (xcKeep > 0) ? (xcTbl.cross[(8 * g8) >> 6] | ((8 * g8 + 4 < N) ? xcTbl.cross[(8 * g8 + 4) >> 6] : 0u)) : 0u;
+      const uint32_t xcM = (xcKeep > 0 && xcMask) ? (__ldg(xcMask + ((8 * g8) >> 6)) | ((8 * g8 + 4 < N) ? __ldg(xcMask + ((8 * g8 + 4) >> 6)) : 0u)) : 0u;
       const uint32_t m = pickMask(myP, fMask, all, xcM);
       if (lane == 0) {
         for (int hf = 0; hf < nLiveHf; ++hf) {
@@ -698,7 +698,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
           if (rt < tiles) fMask |= (1u << rt);
           if (spDiag & 8) { if (rt > 0) fMask |= (1u << (rt - 1)); if (rt + 1 < tiles) fMask |= (1u << (rt + 1)); }
         }
-        const uint32_t xcM = (xcKeep > 0) ? xcTbl.cross[(rg * 4) >> 6] : 0u;
+        const uint32_t xcM = (xcKeep > 0 && xcMask) ? __ldg(xcMask + ((rg * 4) >> 6)) : 0u;
         const uint32_t m = pickMask(myP, fMask, all, xcM);
         if (lane == 0) {
           uint32_t* dst = itemMaskG + (rg * H + h) * 32;
@@ -727,6 +727,7 @@ struct SoftWgState {
   uint4* dBiasWg2 = nullptr;
   uint32_t* dNegInfMask2 = nullptr;
   uint32_t* dBadHead = nullptr;
+  uint32_t* dXcMask = nullptr;
 
   bool ensureAlloc(cudaStream_t stream) {
     if (inited) return true;
@@ -743,6 +744,7 @@ struct SoftWgState {
       if (dBadHead) { (void)cudaFree(dBadHead); dBadHead = nullptr; }
       if (dBiasWg2) { (void)cudaFree(dBiasWg2); dBiasWg2 = nullptr; }
       if (dNegInfMask2) { (void)cudaFree(dNegInfMask2); dNegInfMask2 = nullptr; }
+      if (dXcMask) { (void)cudaFree(dXcMask); dXcMask = nullptr; }
       (void)cudaGetLastError();
       return false;
     };
@@ -755,10 +757,14 @@ struct SoftWgState {
     if (cudaMemsetAsync(dBiasWg2, 0, biasBytes, stream) != cudaSuccess) return fail();
     if (cudaMalloc(&dNegInfMask2, maskBytes) != cudaSuccess) return fail();
     if (cudaMemsetAsync(dNegInfMask2, 0, maskBytes, stream) != cudaSuccess) return fail();
+    if (cudaMalloc(&dXcMask, 32 * sizeof(uint32_t)) != cudaSuccess) return fail();
+    if (cudaMemsetAsync(dXcMask, 0, 32 * sizeof(uint32_t), stream) != cudaSuccess) return fail();
     inited = true;
     return true;
   }
 };
+
+static thread_local SoftWgState gSoftSt[16];
 
 }  // namespace spsw
 
@@ -769,6 +775,14 @@ extern "C" void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep) {
     for (int i = 0; i < 32; ++i) spsw::gXcTbl.cross[i] = 0u;
   }
   spsw::gXcKeep = xcKeep;
+  if (xcKeep > 0) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && spsw::gSoftSt[dev].ensureAlloc(nullptr)) {
+      (void)cudaMemcpy(spsw::gSoftSt[dev].dXcMask, spsw::gXcTbl.cross, 32 * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
 }
 
 extern "C" bool spSoftWgmmaSelect(
@@ -813,7 +827,7 @@ extern "C" bool spSoftWgmmaSelect(
                          fabsf(qkScale - 1.0f) < 1e-6f && layoutOk);
   if (!eligible) return false;
 
-  static thread_local spsw::SoftWgState st[16];
+  auto& st = spsw::gSoftSt;
   if (!st[dev].ensureAlloc(stream)) return false;
 
   const int g8Cnt = (n + 7) / 8;
@@ -831,32 +845,32 @@ extern "C" bool spSoftWgmmaSelect(
 
   static const bool spswOpt = !(getenv("AF3_SPSW_OPT") && !atoi(getenv("AF3_SPSW_OPT")));
   const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
-  const spsw::SpXcTable xcT = spsw::gXcTbl;
   const int xcK = spsw::gXcKeep;
+  const uint32_t* xcPtr = (xcK > 0) ? st[dev].dXcMask : nullptr;
   if (is8) {
     if (spswOpt) {
       spsw::spSoftWgmma2WgFusedK<true, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcPtr, xcK);
     } else {
       spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcPtr, xcK);
     }
   } else if (kSpec) {
     if (spswOpt) {
       spsw::spSoftWgmma2WgFusedK<false, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcPtr, xcK);
     } else {
       spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcPtr, xcK);
     }
   } else {
     spsw::spSoftWgmma2WgFusedK<false, false><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcPtr, xcK);
   }
   return true;
 }
