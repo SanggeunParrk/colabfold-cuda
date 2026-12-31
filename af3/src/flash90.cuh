@@ -125,6 +125,22 @@ inline int spLate16Et1Env()  { static const int v = getenv("AF3_FL_SP_LATE16_ET1
 inline int spLate16MinNEnv() { static const int v = getenv("AF3_FL_SP_LATE16_MINN") ? atoi(getenv("AF3_FL_SP_LATE16_MINN")) : 769; return v; }
 inline int spLate16P0Env()   { static const int v = getenv("AF3_FL_SP_LATE16_P0")   ? atoi(getenv("AF3_FL_SP_LATE16_P0"))   : 1;   return v; }
 inline int spLate16Nr2Env()  { static const int v = getenv("AF3_FL_SP_LATE16_NR2")  ? atoi(getenv("AF3_FL_SP_LATE16_NR2"))  : 1;   return v; }
+// Opt-in Reverse-2D (b,r) dynamic TriAttn sparsity for 8-bit Pairformer trunk slots 0..95 (default 0 = off, byte-exact; requires --spatt)
+inline int spLate8Env()      { static const int v = getenv("AF3_FL_SP_LATE8")       ? atoi(getenv("AF3_FL_SP_LATE8"))       : 0;   return v; }
+inline int spLate8S0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_S0")    ? atoi(getenv("AF3_FL_SP_LATE8_S0"))    : 8;   return v; }
+inline int spLate8S1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_S1")    ? atoi(getenv("AF3_FL_SP_LATE8_S1"))    : 40;  return v; }
+inline int spLate8CapEnv()   { static const int v = getenv("AF3_FL_SP_LATE8_CAP")   ? atoi(getenv("AF3_FL_SP_LATE8_CAP"))   : 48;  return v; }
+inline int spLate8F0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_F0")    ? atoi(getenv("AF3_FL_SP_LATE8_F0"))    : 65;  return v; }
+inline int spLate8T0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_T0")    ? atoi(getenv("AF3_FL_SP_LATE8_T0"))    : 110; return v; }
+inline int spLate8F1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_F1")    ? atoi(getenv("AF3_FL_SP_LATE8_F1"))    : 35;  return v; }
+inline int spLate8T1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_T1")    ? atoi(getenv("AF3_FL_SP_LATE8_T1"))    : 320; return v; }
+inline int spLate8Ef0Env()   { static const int v = getenv("AF3_FL_SP_LATE8_EF0")   ? atoi(getenv("AF3_FL_SP_LATE8_EF0"))   : 65;  return v; }
+inline int spLate8Et0Env()   { static const int v = getenv("AF3_FL_SP_LATE8_ET0")   ? atoi(getenv("AF3_FL_SP_LATE8_ET0"))   : 95;  return v; }
+inline int spLate8Ef1Env()   { static const int v = getenv("AF3_FL_SP_LATE8_EF1")   ? atoi(getenv("AF3_FL_SP_LATE8_EF1"))   : 65;  return v; }
+inline int spLate8Et1Env()   { static const int v = getenv("AF3_FL_SP_LATE8_ET1")   ? atoi(getenv("AF3_FL_SP_LATE8_ET1"))   : 180; return v; }
+inline int spLate8MinNEnv()  { static const int v = getenv("AF3_FL_SP_LATE8_MINN")  ? atoi(getenv("AF3_FL_SP_LATE8_MINN"))  : 769; return v; }
+inline int spLate8P0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_P0")    ? atoi(getenv("AF3_FL_SP_LATE8_P0"))    : 1;   return v; }
+inline int spLate8Nr2Env()   { static const int v = getenv("AF3_FL_SP_LATE8_NR2")   ? atoi(getenv("AF3_FL_SP_LATE8_NR2"))   : 0;   return v; }
 inline uint32_t spSelEnv(bool is8 = true, int n = -1) {
   static const bool set = getenv("AF3_FL_SP_SEL") != nullptr;
   static const uint32_t ev = []() -> uint32_t {
@@ -2896,8 +2912,9 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
   // (#1269) two staggered rows in the last selection pass of the pairformer slots (and pass 1 rem==2 under 16-bit Reverse-2D)
-  const bool spEarlyNr2 = !is8 && spLate16Env() == 3 && spLate16Nr2Env() > 0 && spNrLastEnv(false) > 0 &&
-                          pIn.n >= spLate16MinNEnv() && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 2 &&
+  const bool spEarlyNr2 = ((!is8 && spLate16Env() == 3 && spLate16Nr2Env() > 0 && spNrLastEnv(false) > 0 && pIn.n >= spLate16MinNEnv()) ||
+                           (is8  && spLate8Env()  == 3 && spLate8Nr2Env()  > 0 && spNrLastEnv(true)  > 0 && pIn.n >= spLate8MinNEnv())) &&
+                          spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 2 &&
                           GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                           spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLast2 = (spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 &&
@@ -2951,6 +2968,37 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
           applyRamp16(baseF0, baseT0, f1, defT1);
         }
       }
+    }
+    if (psSel.tailHA < 3) psSel.tailHA = 3;
+  }
+  const int spLate8Mode = (is8 && spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0 &&
+                           GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
+                           pIn.n >= spLate8MinNEnv()) ? spLate8Env() : 0;
+  if (spLate8Mode == 3) {
+    const int spBlk = (int)GATE_OUT.spKey >> 1;
+    const int s0 = spLate8S0Env(), s1 = spLate8S1Env(), sCap = spLate8CapEnv();
+    auto applyRamp8 = [&](int bF, int bT, int eF, int eT) {
+      const int fStart = (bF > 0 && bF < spFloorUse) ? bF : spFloorUse;
+      const int tStart = (bT > spThrUse) ? bT : spThrUse;
+      spFloorUse = fStart;
+      spThrUse = tStart;
+      if (spBlk >= s0 && spBlk < sCap && s1 > s0) {
+        const int den = (s1 - 1 > s0) ? (s1 - 1 - s0) : 1;
+        const int num = (spBlk >= s1 - 1) ? den : (spBlk - s0);
+        const int fEnd = (eF > 0 && eF < fStart) ? eF : fStart;
+        const int tEnd = (eT > tStart) ? eT : tStart;
+        const int thrL = (tStart * (den - num) + tEnd * num + den / 2) / den;
+        const int flrL = (fStart * (den - num) + fEnd * num + den / 2) / den;
+        if (thrL > spThrUse) spThrUse = thrL;
+        if (flrL > 0 && flrL < spFloorUse) spFloorUse = flrL;
+      }
+    };
+    if (SP_REM_SEL >= 2) {
+      if (SP_REM_SEL == 2 || spLate8P0Env() > 0) {
+        applyRamp8(spLate8Ef0Env(), spLate8Et0Env(), spLate8Ef1Env(), spLate8Et1Env());
+      }
+    } else {
+      applyRamp8(spLate8F0Env(), spLate8T0Env(), spLate8F1Env(), spLate8T1Env());
     }
     if (psSel.tailHA < 3) psSel.tailHA = 3;
   }
