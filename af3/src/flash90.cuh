@@ -94,14 +94,41 @@ inline uint32_t* spBufDev() {
 // (claude #1245: chains shorter than AF3_FL_SP_SHORT tokens - peptides, oligonucleotides, ligands - are averaged away in the selector's
 //  64-token tile means. Bit t = tile t holds a token of such a chain: AF3_FL_SP_SHORT_LVL=1 always keeps it as a key tile, =2 also computes
 //  every key for the rows and queries in it. No short chain: no bit, same masks)
+extern "C" __attribute__((weak)) void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep);
+inline int spXcEnv()       { static const int v = getenv("AF3_FL_SP_XC") ? atoi(getenv("AF3_FL_SP_XC")) : 0; return v; }
 inline int spShortEnv()    { static const int v = getenv("AF3_FL_SP_SHORT") ? atoi(getenv("AF3_FL_SP_SHORT")) : 128; return v; }
 inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") ? atoi(getenv("AF3_FL_SP_SHORT_LVL")) : 2; return v; }
 inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
 inline void spShortTiles(const int* asym, int n) {
   SP_SHORT_TILES = 0u;
-  if (!asym || spShortEnv() <= 0 || n > 2048) return;
-  std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
-  for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+  uint32_t cross[32] = {};
+  if (asym && n > 0 && n <= 2048) {
+    if (spShortEnv() > 0) {
+      std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
+      for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+    }
+    const int xc = spXcEnv();
+    if (xc > 0) {
+      const int tiles = (n + 63) >> 6;
+      for (int t = 0; t < tiles; ++t) {
+        uint32_t m = 0u;
+        const int t0 = t * 64, t1 = (t0 + 64 < n) ? (t0 + 64) : n;
+        for (int k = 0; k < tiles; ++k) {
+          const int k0 = k * 64, k1 = (k0 + 64 < n) ? (k0 + 64) : n;
+          bool hasOther = false;
+          for (int j = k0; j < k1 && !hasOther; ++j) {
+            const int cj = asym[j];
+            bool inT = false;
+            for (int i = t0; i < t1; ++i) if (asym[i] == cj) { inT = true; break; }
+            if (!inT) hasOther = true;
+          }
+          if (hasOther) m |= (1u << k);
+        }
+        cross[t] = m;
+      }
+    }
+  }
+  if (spSoftSetXcMasks) spSoftSetXcMasks(cross, spXcEnv());
 }
 // Block-adaptive & Reverse-2D (b,r) dynamic TriAttn sparsity for 16-bit Pairformer trunk slots 0..95 (default 3; requires --spatt; rollback AF3_FL_SP_LATE16=0;
 // fresh mask per block, strictly K>=3, exact non-negative integer interpolation, MIN_N=769 keeping 577..768 Gate-75 bit-exact).
