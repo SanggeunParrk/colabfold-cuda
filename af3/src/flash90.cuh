@@ -3743,9 +3743,9 @@ inline void select(int slot, int n, int& diag, int& k, int& threshold, int& floo
   const bool isMain = (slot >= 4 && slot < SP_CONF_SLOT_BASE);
   if (isMain) {
     if (n <= 576 && slot < minSlot400) return;
-    if (currentPass != 1 && !((extra & 4) && currentPass == 0)) return;
+    if (currentPass != 1 && !((extra & 4) && currentPass == 0 && n > 576)) return;
   } else if (isMsa) {
-    if (!(extra & 1)) return;
+    if (!(extra & 1) || n <= 576) return;
     if (currentPass != 1 && !((extra & 4) && currentPass == 0)) return;
   } else if (isConf) {
     if (!(extra & 2)) return;
