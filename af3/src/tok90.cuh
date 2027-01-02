@@ -328,10 +328,12 @@ inline bool vt8R3On() {
   static const bool on = !(getenv("AF3_TOK_R3_VT8") && !atoi(getenv("AF3_TOK_R3_VT8")));
   return on;
 }
-inline bool tokR400Pv8tOn() {
-  static const bool on = (getenv("AF3_TOK_R400_PV8T") && atoi(getenv("AF3_TOK_R400_PV8T")) != 0);
-  return on;
+// AF3_TOK_R400_PV8T: 1 (default) = n % 8 == 0 in [386, 400] (392, 400); 2 = all even [386, 400]; 0 = off (C439 rollback).
+inline int tokR400Pv8tMode() {
+  static const int mode = getenv("AF3_TOK_R400_PV8T") ? atoi(getenv("AF3_TOK_R400_PV8T")) : 1;
+  return mode;
 }
+inline bool tokR400Pv8tOn() { return tokR400Pv8tMode() > 0; }
 inline bool vt8_7wgOn() {
   static const bool on = !(getenv("AF3_TOK_7WG_VT8") && !atoi(getenv("AF3_TOK_7WG_VT8")));
   return on;
@@ -388,8 +390,11 @@ inline bool r400Pv8tTakes(int n, int samples, int heads) {
   (void)n; (void)samples; (void)heads;
   return false;
 #else
+  const int mode = tokR400Pv8tMode();
+  if (mode <= 0) return false;
   if (samples != 5 || heads != 16 || n < 386 || n > 400 || (n & 1) != 0) return false;
-  if (!hopperKernels() || !tokS192On() || !tokR400Pv8tOn() || !vt8R3On()) return false;
+  if (mode == 1 && (n % 8) != 0) return false;
+  if (!hopperKernels() || !tokS192On() || !vt8R3On()) return false;
   static const bool vt8On = !(getenv("AF3_TOK_VT8") && !atoi(getenv("AF3_TOK_VT8")));
   if (!vt8On) return false;
   const int sms = tokDeviceSms();
